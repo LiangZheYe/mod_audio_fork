@@ -54,6 +54,8 @@ struct private_data {
   switch_codec_t raw_write_codec;
   int raw_write_codec_initialized;
   uint32_t write_ts;
+  uint32_t playout_call_count;
+  uint32_t playout_underrun_count;
 };
 
 typedef struct private_data private_t;
