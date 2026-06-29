@@ -303,6 +303,8 @@ switch_status_t inject_data_init(private_t *tech_pvt,
   tech_pvt->downscale_factor = 1;
   tech_pvt->raw_write_codec_initialized = 0;
   tech_pvt->write_ts = 0;
+  tech_pvt->playout_call_count = 0;
+  tech_pvt->playout_underrun_count = 0;
   if (bidirectional_audio_sample_rate > sampling) {
     tech_pvt->downscale_factor = bidirectional_audio_sample_rate / sampling;
     switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
@@ -808,9 +810,7 @@ switch_bool_t inject_frame(switch_core_session_t *session,
 switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t *tech_pvt) {
   if (!tech_pvt) return SWITCH_TRUE;
 
-  static uint32_t call_count = 0;
-  static uint32_t underrun_count = 0;
-  call_count++;
+  tech_pvt->playout_call_count++;
 
   // Usar lock BLOQUEANTE - crítico para sincronização
   switch_mutex_lock(tech_pvt->mutex);
@@ -818,11 +818,12 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t *tech_pvt) {
   CircularBuffer_t *cBuffer =
       (CircularBuffer_t *)tech_pvt->streamingPlayoutBuffer;
 
-  if (call_count % 50 == 0) {
+  if (tech_pvt->playout_call_count % 50 == 0) {
     switch_log_printf(
         SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-        "(%u) SISTEMA ATIVO #%u: Buffer=%zu samples, Underruns=%u\n",
-        tech_pvt->id, call_count, cBuffer->size(), underrun_count);
+        "(%u) uuid=%s SISTEMA ATIVO #%u: Buffer=%zu samples, Underruns=%u\n",
+        tech_pvt->id, tech_pvt->sessionId, tech_pvt->playout_call_count,
+        cBuffer->size(), tech_pvt->playout_underrun_count);
   }
 
   // Obter frame do FreeSWITCH
@@ -851,7 +852,7 @@ switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t *tech_pvt) {
       switch_core_media_bug_set_write_replace_frame(bug, rframe);
 
     } else {
-      underrun_count++;
+      tech_pvt->playout_underrun_count++;
       // Buffer vazio: enviar silêncio para evitar picotes
       memset(fp, 0, samples_needed * sizeof(int16_t));
       rframe->channels = 1;
