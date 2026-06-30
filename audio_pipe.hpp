@@ -65,7 +65,10 @@ class AudioPipe {
     return (char*)m_audio_buffer + m_audio_buffer_write_offset;
   }
   void binaryWritePtrAdd(size_t len) { m_audio_buffer_write_offset += len; }
-  void binaryWritePtrResetToZero(void) { m_audio_buffer_write_offset = 0; }
+  // Reset the write offset to LWS_PRE (not 0): bytes [0, LWS_PRE) are reserved
+  // as LWS protocol scratch space. Resetting to 0 would let audio overwrite the
+  // LWS_PRE region and desync the write pointer on the next CLIENT_WRITEABLE.
+  void binaryWritePtrReset(void) { m_audio_buffer_write_offset = LWS_PRE; }
   void lockAudioBuffer(void) { m_audio_mutex.lock(); }
   void unlockAudioBuffer(void);
   bool hasBasicAuth(void) { return !m_username.empty() && !m_password.empty(); }

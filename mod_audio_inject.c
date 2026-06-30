@@ -281,10 +281,14 @@ SWITCH_STANDARD_API(inject_function) {
           switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                             SWITCH_LOG_ERROR, "invalid websocket uri: %s\n",
                             argv[2]);
+          switch_core_session_rwunlock(lsession);
+          goto done;
         } else if (sampling % 8000 != 0) {
           switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                             SWITCH_LOG_ERROR, "invalid sample rate: %s\n",
                             argv[4]);
+          switch_core_session_rwunlock(lsession);
+          goto done;
         }
         status = start_capture(lsession, flags, host, port, path, sampling,
                                sslFlags, bidirectional_audio_enable,
@@ -326,6 +330,12 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_audio_inject_load) {
   /* create/register custom event message types */
   if (switch_event_reserve_subclass(EVENT_ERROR) != SWITCH_STATUS_SUCCESS ||
       switch_event_reserve_subclass(EVENT_DISCONNECT) !=
+          SWITCH_STATUS_SUCCESS ||
+      switch_event_reserve_subclass(EVENT_CONNECT_SUCCESS) !=
+          SWITCH_STATUS_SUCCESS ||
+      switch_event_reserve_subclass(EVENT_CONNECT_FAIL) !=
+          SWITCH_STATUS_SUCCESS ||
+      switch_event_reserve_subclass(EVENT_BUFFER_OVERRUN) !=
           SWITCH_STATUS_SUCCESS) {
     switch_log_printf(
         SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
@@ -355,6 +365,9 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_audio_inject_shutdown) {
   // mod_running = 0;
   switch_event_free_subclass(EVENT_DISCONNECT);
   switch_event_free_subclass(EVENT_ERROR);
+  switch_event_free_subclass(EVENT_CONNECT_SUCCESS);
+  switch_event_free_subclass(EVENT_CONNECT_FAIL);
+  switch_event_free_subclass(EVENT_BUFFER_OVERRUN);
 
   return SWITCH_STATUS_SUCCESS;
 }

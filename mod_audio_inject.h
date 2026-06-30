@@ -28,6 +28,9 @@ struct private_data {
   SpeexResamplerState *resampler;
   responseHandler_t responseHandler;
   void *pAudioPipe;
+  /* Opaque pointer to a C++ TechPvtHandle (refcounted lifecycle guard).
+     Kept as void* so this header stays C-compatible; managed in lws_glue.cpp. */
+  void *refctrl;
   int ws_state;
   char host[MAX_WS_URL_LEN];
   unsigned int port;
