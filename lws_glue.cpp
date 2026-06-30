@@ -2,6 +2,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <boost/circular_buffer.hpp>
 #include <cstdlib>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "audio_pipe.hpp"
 #include "mod_audio_inject.h"
@@ -23,6 +25,9 @@ typedef boost::circular_buffer<uint16_t> CircularBuffer_t;
 #define BUFFER_GROW_SIZE (16384)
 
 namespace {
+// Forward declaration: defined below; used by tech_pvt_release().
+void destroy_tech_pvt(private_t *tech_pvt);
+
 static const char *requestedBufferSecs =
     std::getenv("MOD_AUDIO_INJECT_BUFFER_SECS");
 static int nAudioBufferSecs = std::max(
@@ -37,7 +42,63 @@ static unsigned int nServiceThreads __attribute__((unused)) = std::max(
     1, std::min(
            requestedNumServiceThreads ? ::atoi(requestedNumServiceThreads) : 1,
            5));
-static unsigned int idxCallCount = 0;
+// B7 fix: per-session id counter is incremented from multiple API threads;
+// use std::atomic to avoid a data race / UB.
+static std::atomic<unsigned int> idxCallCount{0};
+
+// B5 fix: refcounted lifecycle guard for private_t.
+//
+// The LWS service thread (single, global) fires eventCallback() which derefs
+// tech_pvt, while an API/media thread may concurrently run inject_session_cleanup()
+// -> destroy_tech_pvt() and free tech_pvt's internals. switch_core_session_locate()
+// takes the session rwlock for *reading*, so locaters (eventCallback vs. the stop
+// command) run concurrently and the session lock cannot serialize them.
+//
+// TechPvtHandle is a heap-allocated, atomically refcounted guard. It is registered
+// by key (sessionId|bugname) so the LWS thread can look it up and acquire a
+// reference *atomically with* the cleanup path removing it -- closing the
+// lookup-vs-free race. The last releaser runs destroy_tech_pvt(). private_t itself
+// is kept C-compatible (only a void* refctrl slot was added).
+struct TechPvtHandle {
+  std::atomic<int> refcount;
+  private_t *pvt;
+  explicit TechPvtHandle(private_t *p) : refcount(1), pvt(p) {}
+};
+
+static std::mutex g_registry_mutex;
+static std::unordered_map<std::string, TechPvtHandle *> g_tech_pvt_registry;
+
+static std::string tech_pvt_registry_key(const char *sessionId,
+                                         const char *bugname) {
+  std::string key(sessionId);
+  key.push_back('|');
+  key.append(bugname);
+  return key;
+}
+
+// Register a freshly-initialized tech_pvt under (sessionId|bugname). Caller must
+// have set tech_pvt->sessionId and tech_pvt->bugname already.
+static void tech_pvt_register(private_t *tech_pvt) {
+  TechPvtHandle *h = new TechPvtHandle(tech_pvt);
+  tech_pvt->refctrl = h;
+  const std::string key =
+      tech_pvt_registry_key(tech_pvt->sessionId, tech_pvt->bugname);
+  std::lock_guard<std::mutex> lk(g_registry_mutex);
+  g_tech_pvt_registry[key] = h;
+}
+
+// Drop a reference on the handle; if this is the last one, run destroy_tech_pvt()
+// on the wrapped private_t and delete the handle. Safe to call from any thread
+// (LWS service thread or API/media thread); the session is kept alive (via
+// switch_core_session_locate's read lock) while any callback holds a reference,
+// so the session-pool-backed private_t memory remains valid.
+static void tech_pvt_release(TechPvtHandle *h) {
+  if (!h) return;
+  if (h->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    destroy_tech_pvt(h->pvt);
+    delete h;
+  }
+}
 
 switch_status_t processIncomingBinary(private_t *tech_pvt,
                                       switch_core_session_t * /*session*/,
@@ -210,12 +271,24 @@ static void eventCallback(const char *sessionId, const char *bugname,
                           const char *message, const char *binary, size_t len) {
   switch_core_session_t *session = switch_core_session_locate(sessionId);
   if (session) {
-    switch_channel_t *channel = switch_core_session_get_channel(session);
-    switch_media_bug_t *bug =
-        (switch_media_bug_t *)switch_channel_get_private(channel, bugname);
-    if (bug) {
-      private_t *tech_pvt =
-          (private_t *)switch_core_media_bug_get_user_data(bug);
+    // B5 fix: look up tech_pvt through the refcounted registry instead of via
+    // the media bug's user_data. The lookup + addref is atomic w.r.t.
+    // inject_session_cleanup() removing the entry, so we never dereference a
+    // tech_pvt that is being (or has been) torn down. The session read lock
+    // held via switch_core_session_locate keeps the session-pool-backed
+    // private_t memory valid for the whole callback.
+    TechPvtHandle *handle = nullptr;
+    {
+      const std::string key = tech_pvt_registry_key(sessionId, bugname);
+      std::lock_guard<std::mutex> lk(g_registry_mutex);
+      auto it = g_tech_pvt_registry.find(key);
+      if (it != g_tech_pvt_registry.end()) {
+        handle = it->second;
+        handle->refcount.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (handle) {
+      private_t *tech_pvt = handle->pvt;
       if (tech_pvt) {
         switch (event) {
           case drachtio::AudioPipe::CONNECT_SUCCESS:
@@ -250,6 +323,7 @@ static void eventCallback(const char *sessionId, const char *bugname,
             break;
         }
       }
+      tech_pvt_release(handle);
     }
     switch_core_session_rwunlock(session);
   }
@@ -382,6 +456,11 @@ switch_status_t inject_data_init(private_t *tech_pvt,
 
   switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
                     "(%u) inject_data_init\n", tech_pvt->id);
+
+  // B5 fix: register tech_pvt in the refcounted registry so the LWS thread's
+  // eventCallback() can acquire a reference before using it. Done last, once all
+  // fields (sessionId/bugname especially) are populated and init cannot fail.
+  tech_pvt_register(tech_pvt);
 
   return SWITCH_STATUS_SUCCESS;
 }
@@ -663,7 +742,19 @@ switch_status_t inject_session_cleanup(switch_core_session_t *session,
   }
 
   switch_mutex_unlock(tech_pvt->mutex);
-  destroy_tech_pvt(tech_pvt);
+
+  // B5 fix: remove tech_pvt from the registry so subsequent eventCallback()
+  // invocations from the LWS thread can no longer acquire a reference to it.
+  // Any callback already in flight holds its own reference and will run
+  // destroy_tech_pvt() when it releases last; otherwise we do it now.
+  TechPvtHandle *handle = static_cast<TechPvtHandle *>(tech_pvt->refctrl);
+  {
+    const std::string key =
+        tech_pvt_registry_key(tech_pvt->sessionId, tech_pvt->bugname);
+    std::lock_guard<std::mutex> lk(g_registry_mutex);
+    g_tech_pvt_registry.erase(key);
+  }
+  tech_pvt_release(handle);
   switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO,
                     "(%u) inject_session_cleanup: connection closed\n", id);
   return SWITCH_STATUS_SUCCESS;
@@ -702,11 +793,15 @@ switch_status_t inject_session_graceful_shutdown(switch_core_session_t *session,
 
   if (!tech_pvt) return SWITCH_STATUS_FALSE;
 
+  // B6 fix: read pAudioPipe under tech_pvt->mutex, matching the cleanup path.
+  // Without the lock, inject_session_cleanup() could race and free the AudioPipe
+  // (via destroy_tech_pvt) between the read and the do_graceful_shutdown() call.
+  switch_mutex_lock(tech_pvt->mutex);
   tech_pvt->graceful_shutdown = 1;
-
   drachtio::AudioPipe *pAudioPipe =
       static_cast<drachtio::AudioPipe *>(tech_pvt->pAudioPipe);
   if (pAudioPipe) pAudioPipe->do_graceful_shutdown();
+  switch_mutex_unlock(tech_pvt->mutex);
 
   return SWITCH_STATUS_SUCCESS;
 }
@@ -748,7 +843,7 @@ switch_bool_t inject_frame(switch_core_session_t *session,
           switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                             SWITCH_LOG_ERROR, "(%u) dropping packets!\n",
                             tech_pvt->id);
-          pAudioPipe->binaryWritePtrResetToZero();
+          pAudioPipe->binaryWritePtrReset();
 
           frame.data = pAudioPipe->binaryWritePtr();
           frame.buflen = available = pAudioPipe->binarySpaceAvailable();
