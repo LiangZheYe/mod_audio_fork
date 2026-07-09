@@ -3,6 +3,8 @@
 #include <switch.h>
 
 #include <iostream>
+#include <sstream>
+#include <thread>
 #include <vector>
 
 using namespace drachtio;
@@ -16,6 +18,19 @@ static const char* requestedTcpKeepaliveSecs =
     std::getenv("MOD_AUDIO_INJECT_TCP_KEEPALIVE_SECS");
 static int nTcpKeepaliveSecs =
     requestedTcpKeepaliveSecs ? ::atoi(requestedTcpKeepaliveSecs) : 55;
+
+// Short, stable id string for the current thread, so log lines emitted from the
+// N LWS service threads can be correlated to a specific service thread. Computed
+// once per thread and cached thread-locally.
+static const char* lws_thread_id() {
+  thread_local std::string id;
+  if (id.empty()) {
+    std::ostringstream os;
+    os << std::this_thread::get_id();
+    id = os.str();
+  }
+  return id.c_str();
+}
 }  // namespace
 
 // remove once we update to lws with this helper
@@ -67,10 +82,10 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
 
         ap->getBasicAuth(username, password);
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-                          "AudioPipe::lws_service_thread "
+                          "AudioPipe::lws_service_thread [tid=%s] "
                           "LWS_CALLBACK_CLIENT_APPEND_HANDSHAKE_HEADER "
                           "username: %s, password: xxxxxx\n",
-                          username.c_str());
+                          lws_thread_id(), username.c_str());
         if (dch_lws_http_basic_auth_gen(username.c_str(), password.c_str(), b,
                                         sizeof(b)))
           break;
@@ -82,8 +97,9 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
 
     case LWS_CALLBACK_WS_CLIENT_DROP_PROTOCOL:
       switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-                        "AudioPipe::lws_service_thread "
-                        "LWS_CALLBACK_WS_CLIENT_DROP_PROTOCOL\n");
+                        "AudioPipe::lws_service_thread [tid=%s] "
+                        "LWS_CALLBACK_WS_CLIENT_DROP_PROTOCOL\n",
+                        lws_thread_id());
       break;
 
     case LWS_CALLBACK_EVENT_WAIT_CANCELLED:
@@ -96,9 +112,10 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       int rc = lws_http_client_http_response(wsi);
       switch_log_printf(
           SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-          "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CONNECTION_ERROR: "
+          "AudioPipe::lws_service_thread [tid=%s] "
+          "LWS_CALLBACK_CLIENT_CONNECTION_ERROR: "
           "%s, response status %d\n",
-          in ? (char*)in : "(null)", rc);
+          lws_thread_id(), in ? (char*)in : "(null)", rc);
       if (ap) {
         ap->m_state = LWS_CLIENT_FAILED;
         ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(),
@@ -108,9 +125,9 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       } else {
         switch_log_printf(
             SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-            "AudioPipe::lws_service_thread "
+            "AudioPipe::lws_service_thread [tid=%s] "
             "LWS_CALLBACK_CLIENT_CONNECTION_ERROR unable to find wsi %p..\n",
-            wsi);
+            lws_thread_id(), wsi);
       }
     } break;
 
@@ -134,9 +151,9 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       } else {
         switch_log_printf(
             SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-            "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_ESTABLISHED "
+            "AudioPipe::lws_service_thread [tid=%s] LWS_CALLBACK_CLIENT_ESTABLISHED "
             "unable to find wsi %p..\n",
-            wsi);  // BUG-01 fix: ap is NULL here
+            lws_thread_id(), wsi);  // BUG-01 fix: ap is NULL here
       }
     } break;
     case LWS_CALLBACK_CLIENT_CLOSED: {
@@ -144,9 +161,9 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       if (!ap) {
         switch_log_printf(
             SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-            "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_CLOSED unable "
-            "to find wsi %p..\n",
-            wsi);  // BUG-01 fix: ap is NULL here
+            "AudioPipe::lws_service_thread [tid=%s] LWS_CALLBACK_CLIENT_CLOSED "
+            "unable to find wsi %p..\n",
+            lws_thread_id(), wsi);  // BUG-01 fix: ap is NULL here
         return 0;
       }
       if (ap->m_state == LWS_CLIENT_DISCONNECTING) {
@@ -157,7 +174,9 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       } else if (ap->m_state == LWS_CLIENT_CONNECTED) {
         // closed by far end
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-                          "%s socket closed by far end\n", ap->m_uuid.c_str());
+                          "AudioPipe::lws_service_thread [tid=%s] %s socket "
+                          "closed by far end\n",
+                          lws_thread_id(), ap->m_uuid.c_str());
         ap->m_callback(ap->m_uuid.c_str(), ap->m_bugname.c_str(),
                        AudioPipe::CONNECTION_DROPPED, NULL, NULL, len);
       }
@@ -176,16 +195,18 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       if (!ap) {
         switch_log_printf(
             SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-            "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_RECEIVE unable "
-            "to find wsi %p..\n",
-            wsi);  // BUG-01 fix: ap is NULL here
+            "AudioPipe::lws_service_thread [tid=%s] LWS_CALLBACK_CLIENT_RECEIVE "
+            "unable to find wsi %p..\n",
+            lws_thread_id(), wsi);  // BUG-01 fix: ap is NULL here
         return 0;
       }
 
       if (ap->m_state == LWS_CLIENT_DISCONNECTING) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-                          "AudioPipe::lws_service_thread race condition: got "
-                          "incoming message while closing the connection.\n");
+                          "AudioPipe::lws_service_thread [tid=%s] race "
+                          "condition: got incoming message while closing the "
+                          "connection.\n",
+                          lws_thread_id());
         return 0;
       }
 
@@ -196,18 +217,21 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
         } else if (len > 0) {
           switch_log_printf(
               SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-              "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_RECEIVE "
-              "received unexpected binary frame, discarding.\n");
+              "AudioPipe::lws_service_thread [tid=%s] LWS_CALLBACK_CLIENT_RECEIVE "
+              "received unexpected binary frame, discarding.\n",
+              lws_thread_id());
         } else {
           switch_log_printf(
               SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
-              "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_RECEIVE "
-              "received zero length binary frame, discarding.\n");
+              "AudioPipe::lws_service_thread [tid=%s] LWS_CALLBACK_CLIENT_RECEIVE "
+              "received zero length binary frame, discarding.\n",
+              lws_thread_id());
         }
       } else {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
-                          "AudioPipe::lws_service_thread received text frame, "
-                          "ignoring (JSON signaling removed)\n");
+                          "AudioPipe::lws_service_thread [tid=%s] received text "
+                          "frame, ignoring (JSON signaling removed)\n",
+                          lws_thread_id());
       }
     } break;
 
@@ -216,18 +240,19 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
       if (!ap) {
         switch_log_printf(
             SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-            "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_WRITEABLE "
+            "AudioPipe::lws_service_thread [tid=%s] LWS_CALLBACK_CLIENT_WRITEABLE "
             "unable to find wsi %p..\n",
-            wsi);  // BUG-01 fix: ap is NULL here
+            lws_thread_id(), wsi);  // BUG-01 fix: ap is NULL here
         return 0;
       }
 
       // check for graceful close - send a zero length binary frame
       if (ap->isGracefulShutdown()) {
         switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-                          "%s graceful shutdown - sending zero length binary "
-                          "frame to flush any final responses\n",
-                          ap->m_uuid.c_str());
+                          "AudioPipe::lws_service_thread [tid=%s] %s graceful "
+                          "shutdown - sending zero length binary frame to flush "
+                          "any final responses\n",
+                          lws_thread_id(), ap->m_uuid.c_str());
         std::lock_guard<std::mutex> lk(ap->m_audio_mutex);
         lws_write(wsi, (unsigned char*)ap->m_audio_buffer + LWS_PRE, 0,
                   LWS_WRITE_BINARY);
@@ -250,9 +275,10 @@ int AudioPipe::lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
           if (sent < (int)datalen) {
             switch_log_printf(
                 SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-                "AudioPipe::lws_service_thread LWS_CALLBACK_CLIENT_WRITEABLE "
+                "AudioPipe::lws_service_thread [tid=%s] "
+                "LWS_CALLBACK_CLIENT_WRITEABLE "
                 "%s attemped to send %lu only sent %d wsi %p..\n",
-                ap->m_uuid.c_str(), datalen, sent, wsi);
+                lws_thread_id(), ap->m_uuid.c_str(), datalen, sent, wsi);
           }
           ap->m_audio_buffer_write_offset = LWS_PRE;
         }
@@ -427,6 +453,9 @@ void AudioPipe::addPendingWrite(AudioPipe* ap) {
 }
 
 bool AudioPipe::lws_service_thread() {
+  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
+                    "AudioPipe::lws_service_thread [tid=%s] loop starting\n",
+                    lws_thread_id());
   // Each of the N service threads runs this loop on the shared context created
   // once in initialize(). LWS pins every wsi to one service thread, so a call's
   // WRITEABLE (uplink send) and RECEIVE (downlink resample) callbacks always run
@@ -566,12 +595,16 @@ bool AudioPipe::connect_client(struct lws_per_vhost_data* vhd) {
   // BUG-16 fix: replace assert with runtime check to protect production builds
   if (!m_audio_buffer) {
     switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-                      "connect_client: m_audio_buffer is null\n");
+                      "AudioPipe::lws_service_thread [tid=%s] connect_client: "
+                      "m_audio_buffer is null\n",
+                      lws_thread_id());
     return false;
   }
   if (m_vhd != nullptr) {
     switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-                      "connect_client: m_vhd is already set\n");
+                      "AudioPipe::lws_service_thread [tid=%s] connect_client: "
+                      "m_vhd is already set\n",
+                      lws_thread_id());
     return false;
   }
 
@@ -592,8 +625,9 @@ bool AudioPipe::connect_client(struct lws_per_vhost_data* vhd) {
 
   m_wsi = lws_client_connect_via_info(&i);
   switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,
-                    "%s attempting connection, wsi is %p\n", m_uuid.c_str(),
-                    m_wsi);
+                    "AudioPipe::lws_service_thread [tid=%s] %s attempting "
+                    "connection, wsi is %p\n",
+                    lws_thread_id(), m_uuid.c_str(), m_wsi);
 
   if (!m_wsi) {
     // lws_client_connect_via_info() can fail synchronously. In that case no
