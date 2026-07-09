@@ -372,15 +372,6 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_audio_inject_shutdown) {
   return SWITCH_STATUS_SUCCESS;
 }
 
-/*
-  If it exists, this is called in it's own thread when the module-load completes
-  If it returns anything but SWITCH_STATUS_TERM it will be called again
-  automatically Macro expands to: switch_status_t mod_audio_inject_runtime()
-*/
-/*
-SWITCH_MODULE_RUNTIME_FUNCTION(mod_audio_inject_runtime)
-{
-  inject_service_threads(&mod_running);
-        return SWITCH_STATUS_TERM;
-}
-*/
+/* Module runtime loop is unused: LWS service threads are started in
+   AudioPipe::initialize() (called from inject_init()), not via
+   SWITCH_MODULE_RUNTIME. */

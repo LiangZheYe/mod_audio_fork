@@ -38,7 +38,7 @@ static const char *mySubProtocolName =
     std::getenv("MOD_AUDIO_INJECT_SUBPROTOCOL_NAME")
         ? std::getenv("MOD_AUDIO_INJECT_SUBPROTOCOL_NAME")
         : "audio.drachtio.org";
-static unsigned int nServiceThreads __attribute__((unused)) = std::max(
+static unsigned int nServiceThreads = std::max(
     1, std::min(
            requestedNumServiceThreads ? ::atoi(requestedNumServiceThreads) : 1,
            5));
@@ -671,11 +671,15 @@ switch_status_t inject_init() {
   switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
                     "mod_audio_inject: sub-protocol:              %s\n",
                     mySubProtocolName);
+  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+                    "mod_audio_inject: lws service threads:      %u\n",
+                    nServiceThreads);
 
   // int logs = LLL_ERR | LLL_WARN | LLL_NOTICE | LLL_INFO | LLL_PARSER |
   // LLL_HEADER | LLL_EXT | LLL_CLIENT  | LLL_LATENCY | LLL_DEBUG ;
   int logs = LLL_ERR | LLL_WARN | LLL_NOTICE;
-  drachtio::AudioPipe::initialize(mySubProtocolName, logs, lws_logger);
+  drachtio::AudioPipe::initialize(mySubProtocolName, logs, lws_logger,
+                                  nServiceThreads);
   switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
                     "mod_audio_inject successfully initialized\n");
   return SWITCH_STATUS_SUCCESS;

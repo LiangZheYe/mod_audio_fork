@@ -47,7 +47,7 @@ Three thread types interact, making thread safety the central concern:
 
 1. **FS Media threads** (per-session) — call `capture_callback` every 20ms for READ and WRITE_REPLACE events. Must return fast; no blocking I/O.
 2. **FS API thread** — handles `uuid_audio_inject` CLI/ESL commands. Uses `switch_core_session_locate`/`rwunlock` for safe session access.
-3. **LWS service thread** (global singleton) — runs `lws_service()` event loop. All LWS API calls must happen here. Other threads communicate via pending-operation lists + `lws_cancel_service()`.
+3. **LWS service threads** (N, configurable via `MOD_AUDIO_INJECT_SERVICE_THREADS`, default 1) — each runs an `lws_service()` event loop on the shared `lws_context`; LWS pins every wsi to one service thread, so a call's WRITEABLE (uplink send) and RECEIVE (downlink resample) callbacks always run on the same thread. `lws_cancel_service()` wakes all service threads. All LWS API calls happen on a service thread; other threads communicate via pending-operation lists + `lws_cancel_service()`.
 
 ### Key Synchronization
 
