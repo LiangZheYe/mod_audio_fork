@@ -92,6 +92,10 @@ Three thread types interact, making thread safety the central concern:
 
 `MOD_AUDIO_BASIC_AUTH_USERNAME`, `MOD_AUDIO_BASIC_AUTH_PASSWORD`, `MOD_AUDIO_INJECT_ALLOW_SELFSIGNED`, `MOD_AUDIO_INJECT_SKIP_SERVER_CERT_HOSTNAME_CHECK`, `MOD_AUDIO_INJECT_ALLOW_EXPIRED`.
 
+`MOD_AUDIO_INJECT_HANGUP_ON_DISCONNECT` (default `true`) - when the WebSocket disconnects (`mod_audio_inject::disconnect`) or fails to connect (`mod_audio_inject::connect_failed`), hang up the call. Set `false` to keep the call alive (legacy behavior); the event is still fired either way.
+
+`MOD_AUDIO_INJECT_DISCONNECT_HANGUP_CAUSE` (default `NETWORK_OUT_OF_ORDER`) - FreeSWITCH cause name used when auto-hanging-up (e.g. `NORMAL_CLEARING`, `NETWORK_OUT_OF_ORDER`, `RECOVERY_ON_TIMER_EXPIRE`). Unknown values fall back to the default. Applies to both disconnect and connect-failure.
+
 ## API Commands
 
 All via `uuid_audio_inject <uuid> <command> [args...]`:
@@ -107,3 +111,5 @@ Mix types: `mono`, `mixed`, `stereo`. Sample rates: any multiple of 8000 (e.g. `
 ## Events
 
 Module fires these FreeSWITCH custom events: `mod_audio_inject::connect`, `connect_failed`, `disconnect`, `error`, `buffer_overrun`.
+
+By default, `disconnect` and `connect_failed` also hang up the call (configurable via `MOD_AUDIO_INJECT_HANGUP_ON_DISCONNECT`). The event is fired before the hangup so ESL/dialplan consumers still receive it.
