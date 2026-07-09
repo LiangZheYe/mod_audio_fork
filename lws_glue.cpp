@@ -266,6 +266,41 @@ switch_status_t processIncomingBinary(private_t *tech_pvt,
   return SWITCH_STATUS_SUCCESS;
 }
 
+// Hang up the call when the WebSocket becomes unavailable (far-end drop or
+// connect failure), unless the channel explicitly opts out. Controlled by:
+//   MOD_AUDIO_INJECT_HANGUP_ON_DISCONNECT   "true"/"false" (default "true")
+//   MOD_AUDIO_INJECT_DISCONNECT_HANGUP_CAUSE FS cause name
+//       (default "NETWORK_OUT_OF_ORDER")
+// Safe to call from the LWS service thread: the caller (eventCallback) holds a
+// session read lock via switch_core_session_locate(), and switch_channel_hangup
+// is the canonical thread-safe hangup primitive (acquires only the channel's own
+// flag mutex). It is asynchronous - it queues teardown without destroying the
+// session or media bug here, so the existing SWITCH_ABC_TYPE_CLOSE ->
+// inject_session_cleanup path runs normally afterward.
+static void maybe_hangup_on_ws_unavailable(switch_core_session_t *session) {
+  switch_channel_t *channel = switch_core_session_get_channel(session);
+  if (!channel) return;
+
+  const char *opt = switch_channel_get_variable(
+      channel, "MOD_AUDIO_INJECT_HANGUP_ON_DISCONNECT");
+  // Default: enabled. Skip only when explicitly set to a falsy value.
+  if (!zstr(opt) && !switch_true(opt)) return;
+
+  switch_call_cause_t cause = SWITCH_CAUSE_NETWORK_OUT_OF_ORDER;
+  const char *cause_str = switch_channel_get_variable(
+      channel, "MOD_AUDIO_INJECT_DISCONNECT_HANGUP_CAUSE");
+  if (!zstr(cause_str)) {
+    switch_call_cause_t parsed = switch_channel_str2cause(cause_str);
+    if (parsed != SWITCH_CAUSE_NONE) cause = parsed;  // fall back on unknown
+  }
+
+  switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE,
+                    "mod_audio_inject: websocket unavailable; hanging up "
+                    "channel (cause=%s)\n",
+                    switch_channel_cause2str(cause));
+  switch_channel_hangup(channel, cause);
+}
+
 static void eventCallback(const char *sessionId, const char *bugname,
                           drachtio::AudioPipe::NotifyEvent_t event,
                           const char *message, const char *binary, size_t len) {
@@ -306,12 +341,14 @@ static void eventCallback(const char *sessionId, const char *bugname,
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                               SWITCH_LOG_NOTICE, "connection failed: %s\n",
                               message);
+            maybe_hangup_on_ws_unavailable(session);
           } break;
           case drachtio::AudioPipe::CONNECTION_DROPPED:
             tech_pvt->responseHandler(session, EVENT_DISCONNECT, NULL);
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
                               SWITCH_LOG_NOTICE,
                               "connection dropped from far end\n");
+            maybe_hangup_on_ws_unavailable(session);
             break;
           case drachtio::AudioPipe::CONNECTION_CLOSED_GRACEFULLY:
             switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session),
