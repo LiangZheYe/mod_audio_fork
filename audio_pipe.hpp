@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace drachtio {
 
@@ -42,7 +43,7 @@ class AudioPipe {
   };
 
   static void initialize(const char* protocolName, int loglevel,
-                         log_emit_function logger);
+                         log_emit_function logger, unsigned int nThreads);
   static bool deinitialize();
   static bool lws_service_thread();
 
@@ -102,7 +103,8 @@ class AudioPipe {
   void operator=(const AudioPipe&) = delete;
 
  private:
-  static std::thread serviceThread;
+  static std::vector<std::thread> serviceThreads;
+  static unsigned int s_nServiceThreads;
 
   static int lws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                           void* user, void* in, size_t len);
@@ -117,7 +119,7 @@ class AudioPipe {
   static log_emit_function logger;
 
   static std::mutex mapMutex;
-  static bool stopFlag;
+  static std::atomic<bool> stopFlag;
 
   static AudioPipe* findAndRemovePendingConnect(struct lws* wsi);
   static AudioPipe* findPendingConnect(struct lws* wsi);

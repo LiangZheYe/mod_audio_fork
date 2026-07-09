@@ -278,7 +278,8 @@ static const lws_retry_bo_t retry = {
 };
 
 struct lws_context* AudioPipe::context = nullptr;
-std::thread AudioPipe::serviceThread;
+std::vector<std::thread> AudioPipe::serviceThreads;
+unsigned int AudioPipe::s_nServiceThreads = 1;
 std::string AudioPipe::protocolName;
 std::mutex AudioPipe::mutex_connects;
 std::mutex AudioPipe::mutex_disconnects;
@@ -288,7 +289,7 @@ std::list<AudioPipe*> AudioPipe::pendingDisconnects;
 std::list<AudioPipe*> AudioPipe::pendingWrites;
 AudioPipe::log_emit_function AudioPipe::logger;
 std::mutex AudioPipe::mapMutex;
-bool AudioPipe::stopFlag;
+std::atomic<bool> AudioPipe::stopFlag{false};
 
 void AudioPipe::processPendingConnects(lws_per_vhost_data* vhd) {
   std::list<AudioPipe*> connects;
@@ -426,18 +427,45 @@ void AudioPipe::addPendingWrite(AudioPipe* ap) {
 }
 
 bool AudioPipe::lws_service_thread() {
-  struct lws_context_creation_info info;
+  // Each of the N service threads runs this loop on the shared context created
+  // once in initialize(). LWS pins every wsi to one service thread, so a call's
+  // WRITEABLE (uplink send) and RECEIVE (downlink resample) callbacks always run
+  // on the same thread, and different calls are distributed across the N threads.
+  int n;
+  do {
+    // Non-zero poll timeout: blocks inside lws until events arrive or the timeout
+    // elapses, avoiding a busy-spin that would pin cores at 100% when idle.
+    // lws_cancel_service() (pending ops, shutdown) wakes the loop immediately.
+    n = lws_service(context, 1000);
+  } while (n >= 0 && !stopFlag.load());
 
-  const struct lws_protocols protocols[] = {
+  return true;
+}
+
+void AudioPipe::initialize(const char* protocol, int loglevel,
+                           log_emit_function logger, unsigned int nThreads) {
+  protocolName = protocol;
+  lws_set_log_level(loglevel, logger);
+  // Clamp to 1..5; values outside the range are not useful and LWS allocates
+  // per-service-thread structures.
+  s_nServiceThreads = std::max(1u, std::min(nThreads, 5u));
+
+  // protocols must outlive the context (LWS keeps a pointer to it). A
+  // function-static gives program lifetime; protocolName is set once above and
+  // never mutated, so the captured c_str() pointer stays valid.
+  static const struct lws_protocols protocols[] = {
       {protocolName.c_str(), AudioPipe::lws_callback, sizeof(void*), 1024, 0,
        nullptr, 0},
       {NULL, NULL, 0, 0, 0, nullptr, 0}};
 
+  struct lws_context_creation_info info;
   memset(&info, 0, sizeof info);
   info.port = CONTEXT_PORT_NO_LISTEN;
   info.protocols = protocols;
   info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-
+  // Distribute fds across N service threads (each calling lws_service() on this
+  // same context). lws_cancel_service() wakes all service threads.
+  info.threads = s_nServiceThreads;
   info.ka_time = nTcpKeepaliveSecs;  // tcp keep-alive timer
   info.ka_probes = 4;    // number of times to try ka before closing connection
   info.ka_interval = 5;  // time between ka's
@@ -449,47 +477,41 @@ bool AudioPipe::lws_service_thread() {
       10;  // secs to allow a client to hold an ah without using it
   info.retry_and_idle_policy = &retry;
 
-  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-                    "AudioPipe::lws_service_thread creating context\n");
+  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
+                    "AudioPipe::initialize starting (%u service threads)\n",
+                    s_nServiceThreads);
 
+  // Create the single shared context before spawning any service threads.
   context = lws_create_context(&info);
   if (!context) {
-    switch_log_printf(
-        SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
-        "AudioPipe::lws_service_thread failed creating context\n");
-    return false;
+    switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+                      "AudioPipe::initialize failed creating context\n");
+    return;
   }
 
-  int n;
-  do {
-    n = lws_service(context, 0);
-  } while (n >= 0 && !stopFlag);
-
-  lwsl_notice("AudioPipe::lws_service_thread ending\n");
-  lws_context_destroy(context);
-
-  return true;
-}
-
-void AudioPipe::initialize(const char* protocol, int loglevel,
-                           log_emit_function logger) {
-  protocolName = protocol;
-  lws_set_log_level(loglevel, logger);
-
-  switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
-                    "AudioPipe::initialize starting\n");
   std::lock_guard<std::mutex> lock(mapMutex);
-  stopFlag = false;
-  serviceThread = std::thread(&AudioPipe::lws_service_thread);
+  stopFlag.store(false);
+  for (unsigned int i = 0; i < s_nServiceThreads; ++i) {
+    serviceThreads.emplace_back(&AudioPipe::lws_service_thread);
+  }
 }
 
 bool AudioPipe::deinitialize() {
   switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE,
                     "AudioPipe::deinitialize\n");
   std::lock_guard<std::mutex> lock(mapMutex);
-  stopFlag = true;
-  if (serviceThread.joinable()) {
-    serviceThread.join();
+  stopFlag.store(true);
+  // Wake every service thread blocked in lws_service() so it observes stopFlag
+  // and exits promptly, instead of waiting up to the 1s poll timeout.
+  if (context) lws_cancel_service(context);
+  for (auto& t : serviceThreads) {
+    if (t.joinable()) t.join();
+  }
+  serviceThreads.clear();
+  // Destroy the context only after all service threads have stopped.
+  if (context) {
+    lws_context_destroy(context);
+    context = nullptr;
   }
   return true;
 }

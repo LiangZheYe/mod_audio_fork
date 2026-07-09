@@ -25,6 +25,5 @@ switch_status_t inject_session_graceful_shutdown(switch_core_session_t *session,
 switch_bool_t inject_frame(switch_core_session_t *session,
                          switch_media_bug_t *bug);
 switch_bool_t dub_speech_frame(switch_media_bug_t *bug, private_t *tech_pvt);
-switch_status_t inject_service_threads();
 switch_status_t inject_session_connect(void **ppUserData);
 #endif
