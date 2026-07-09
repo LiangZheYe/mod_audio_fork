@@ -45,7 +45,7 @@ class AudioPipe {
   static void initialize(const char* protocolName, int loglevel,
                          log_emit_function logger, unsigned int nThreads);
   static bool deinitialize();
-  static bool lws_service_thread();
+  static bool lws_service_thread(unsigned int tsi);
 
   // constructor
   AudioPipe(const char* uuid, const char* host, unsigned int port,

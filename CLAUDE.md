@@ -47,7 +47,7 @@ Three thread types interact, making thread safety the central concern:
 
 1. **FS Media threads** (per-session) — call `capture_callback` every 20ms for READ and WRITE_REPLACE events. Must return fast; no blocking I/O.
 2. **FS API thread** — handles `uuid_audio_inject` CLI/ESL commands. Uses `switch_core_session_locate`/`rwunlock` for safe session access.
-3. **LWS service threads** (N, configurable via `MOD_AUDIO_INJECT_SERVICE_THREADS`, default 1) — each runs an `lws_service()` event loop on the shared `lws_context`; LWS pins every wsi to one service thread, so a call's WRITEABLE (uplink send) and RECEIVE (downlink resample) callbacks always run on the same thread. `lws_cancel_service()` wakes all service threads. All LWS API calls happen on a service thread; other threads communicate via pending-operation lists + `lws_cancel_service()`.
+3. **LWS service threads** (N, configurable via `MOD_AUDIO_INJECT_SERVICE_THREADS`, default 1) — each runs an `lws_service_tsi(context, ..., i)` event loop on the shared `lws_context` for its own thread index `i`; LWS pins every wsi to one service thread, so a call's WRITEABLE (uplink send) and RECEIVE (downlink resample) callbacks always run on the same thread. `lws_cancel_service()` wakes all service threads. All LWS API calls happen on a service thread; other threads communicate via pending-operation lists + `lws_cancel_service()`. **N>1 requires libwebsockets built with `-DLWS_MAX_SMP >= N`**: lws clamps `count_threads` to `LWS_MAX_SMP` and the result is not queryable by the consumer (`struct lws_context` is opaque), so with a stock `LWS_MAX_SMP=1` build N>1 accesses `pt[]` out of bounds and crashes - keep N=1 unless lws is rebuilt with SMP.
 
 ### Key Synchronization
 
@@ -82,7 +82,7 @@ Three thread types interact, making thread safety the central concern:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MOD_AUDIO_INJECT_SUBPROTOCOL_NAME` | `audio.drachtio.org` | WebSocket sub-protocol |
-| `MOD_AUDIO_INJECT_SERVICE_THREADS` | `1` | LWS service threads (1–5) |
+| `MOD_AUDIO_INJECT_SERVICE_THREADS` | `1` | LWS service threads (1–5); N>1 requires lws built with -DLWS_MAX_SMP>=N (else crash) |
 | `MOD_AUDIO_INJECT_BUFFER_SECS` | `2` | Uplink audio buffer in seconds (1–5) |
 | `MOD_AUDIO_INJECT_TCP_KEEPALIVE_SECS` | `55` | TCP keepalive interval |
 | `MOD_AUDIO_INJECT_HTTP_AUTH_USER` | (empty) | Global HTTP Basic Auth username |

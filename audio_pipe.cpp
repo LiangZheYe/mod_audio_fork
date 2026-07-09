@@ -452,20 +452,22 @@ void AudioPipe::addPendingWrite(AudioPipe* ap) {
                                 // ap->m_vhd->context which may be null
 }
 
-bool AudioPipe::lws_service_thread() {
+bool AudioPipe::lws_service_thread(unsigned int tsi) {
   switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-                    "AudioPipe::lws_service_thread [tid=%s] loop starting\n",
-                    lws_thread_id());
+                    "AudioPipe::lws_service_thread [tid=%s] tsi=%u loop "
+                    "starting\n",
+                    lws_thread_id(), tsi);
   // Each of the N service threads runs this loop on the shared context created
-  // once in initialize(). LWS pins every wsi to one service thread, so a call's
-  // WRITEABLE (uplink send) and RECEIVE (downlink resample) callbacks always run
-  // on the same thread, and different calls are distributed across the N threads.
+  // once in initialize(). Thread i services pt[i] via lws_service_tsi(); LWS
+  // pins every wsi to one service thread, so a call's WRITEABLE (uplink send)
+  // and RECEIVE (downlink resample) callbacks always run on the same thread,
+  // and different calls are distributed across the N threads.
   int n;
   do {
     // Non-zero poll timeout: blocks inside lws until events arrive or the timeout
     // elapses, avoiding a busy-spin that would pin cores at 100% when idle.
     // lws_cancel_service() (pending ops, shutdown) wakes the loop immediately.
-    n = lws_service(context, 1000);
+    n = lws_service_tsi(context, 1000, (int)tsi);
   } while (n >= 0 && !stopFlag.load());
 
   return true;
@@ -478,6 +480,18 @@ void AudioPipe::initialize(const char* protocol, int loglevel,
   // Clamp to 1..5; values outside the range are not useful and LWS allocates
   // per-service-thread structures.
   s_nServiceThreads = std::max(1u, std::min(nThreads, 5u));
+
+  if (s_nServiceThreads > 1) {
+    switch_log_printf(
+        SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+        "AudioPipe::initialize: %u service threads requested. Multi-thread "
+        "service requires libwebsockets built with -DLWS_MAX_SMP >= %u; with "
+        "a stock lws build (LWS_MAX_SMP=1) set MOD_AUDIO_INJECT_SERVICE_THREADS=1 "
+        "or rebuild lws with SMP, otherwise N>1 accesses pt[] out of bounds and "
+        "crashes. lws clamps count_threads to LWS_MAX_SMP and the result is not "
+        "queryable by the consumer (struct lws_context is opaque).\n",
+        s_nServiceThreads, s_nServiceThreads);
+  }
 
   // protocols must outlive the context (LWS keeps a pointer to it). A
   // function-static gives program lifetime; protocolName is set once above and
@@ -492,9 +506,13 @@ void AudioPipe::initialize(const char* protocol, int loglevel,
   info.port = CONTEXT_PORT_NO_LISTEN;
   info.protocols = protocols;
   info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-  // Distribute fds across N service threads (each calling lws_service() on this
-  // same context). lws_cancel_service() wakes all service threads.
-  info.threads = s_nServiceThreads;
+  // Distribute fds across N service threads (each calling lws_service_tsi() on
+  // this same context, with its own tsi index). lws_cancel_service() wakes all
+  // NOTE: requires libwebsockets built with -DLWS_MAX_SMP >= N; lws clamps
+  // count_threads to LWS_MAX_SMP at runtime and that value is not queryable
+  // from the consumer (struct lws_context is opaque). With a stock SMP=1 lws
+  // build, keep MOD_AUDIO_INJECT_SERVICE_THREADS=1.
+  info.count_threads = s_nServiceThreads;
   info.ka_time = nTcpKeepaliveSecs;  // tcp keep-alive timer
   info.ka_probes = 4;    // number of times to try ka before closing connection
   info.ka_interval = 5;  // time between ka's
@@ -521,7 +539,7 @@ void AudioPipe::initialize(const char* protocol, int loglevel,
   std::lock_guard<std::mutex> lock(mapMutex);
   stopFlag.store(false);
   for (unsigned int i = 0; i < s_nServiceThreads; ++i) {
-    serviceThreads.emplace_back(&AudioPipe::lws_service_thread);
+    serviceThreads.emplace_back(&AudioPipe::lws_service_thread, i);
   }
 }
 
@@ -530,8 +548,8 @@ bool AudioPipe::deinitialize() {
                     "AudioPipe::deinitialize\n");
   std::lock_guard<std::mutex> lock(mapMutex);
   stopFlag.store(true);
-  // Wake every service thread blocked in lws_service() so it observes stopFlag
-  // and exits promptly, instead of waiting up to the 1s poll timeout.
+  // Wake every service thread blocked in lws_service_tsi() so it observes
+  // stopFlag and exits promptly, instead of waiting up to the 1s poll timeout.
   if (context) lws_cancel_service(context);
   for (auto& t : serviceThreads) {
     if (t.joinable()) t.join();
