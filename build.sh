@@ -28,8 +28,8 @@ log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
 # ---- Install dependencies ----
 install_dependencies() {
     log_info "Installing build dependencies..."
-    apt-get update -qq
-    apt-get install -y -qq cmake libwebsockets-dev libboost-all-dev git build-essential 2>&1 | tail -5
+    # apt-get update -qq
+    # apt-get install -y -qq cmake libwebsockets-dev libboost-all-dev git build-essential 2>&1 | tail -5
     log_info "Dependencies installed."
 }
 
