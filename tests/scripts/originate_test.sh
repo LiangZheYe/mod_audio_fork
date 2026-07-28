@@ -135,7 +135,7 @@ for i in $(seq 1 "$LOOPS"); do
 
   # 1. originate 建立通话
   log "发起 originate..."
-  ORIG_RESULT=$($FS_CLI -x "originate {${ORIGINATE_VARS}}sofia/internal/sip:${SIPP_HOST}:${SIPP_PORT} &playback({loops=-1}tone_stream://%(20000,0,1))" 2>&1) || true
+  ORIG_RESULT=$($FS_CLI -x "originate {${ORIGINATE_VARS}}sofia/internal/sip:${SIPP_HOST}:${SIPP_PORT};transport=tcp &playback({loops=-1}tone_stream://%(20000,0,1))" 2>&1) || true
 
   if echo "$ORIG_RESULT" | grep -q "+OK"; then
     log "originate 成功: $ORIG_RESULT"

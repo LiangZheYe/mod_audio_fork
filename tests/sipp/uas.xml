@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<scenario name="UAS_Play">
+
+  <!-- ========== 1. 接收 INVITE (TCP 传输由命令行 -t tn 指定) ========== -->
+  <recv request="INVITE" crlf="true"/>
+
+  <!-- ========== 2. 回复 100 Trying (临时响应, 无 To tag) ========== -->
+  <send>
+    <![CDATA[
+      SIP/2.0 100 Trying
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <!-- ========== 3. 回复 180 Ringing (开始振铃, 带 To tag 建立早期对话) ========== -->
+  <send>
+    <![CDATA[
+      SIP/2.0 180 Ringing
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:sipp@[local_ip]:[local_port];transport=tcp>
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <!-- ========== 4. 振铃 3 秒 ========== -->
+  <pause milliseconds="3000"/>
+
+  <!-- ========== 5. 回复 200 OK (携带 SDP, 接通呼叫; RTP 仍走 UDP) ========== -->
+  <send retrans="500">
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:sipp@[local_ip]:[local_port];transport=tcp>
+      Content-Type: application/sdp
+      Content-Length: [len]
+
+      v=0
+      o=user1 [call_number] 1 IN IP4 [media_ip]
+      s=-
+      c=IN IP4 [media_ip]
+      t=0 0
+      m=audio [auto_media_port] RTP/AVP 8
+      a=rtpmap:8 PCMA/8000
+      a=ptime:20
+      a=sendrecv
+    ]]>
+  </send>
+
+  <!-- ========== 6. 接收 ACK, 同时捕获 dialog 标识用于超时主动 BYE ==========
+       UAS 主动发 in-dialog 请求时, From/To 必须是 UAS 视角(与收到的相反):
+         $us           = 收到的 To 值 (sipp 自己的 identity + 自己的 tag) -> BYE 的 From
+         $them         = 收到的 From 值 (对端 identity + 对端 tag)        -> BYE 的 To
+         $peer_contact = 对端 Contact 的 URI (去掉尖括号)                -> BYE 的 Request-URI -->
+  <recv request="ACK">
+    <action>
+      <!-- search_in="hdr" 已只返回 header 值(并去前导空格), 所以直接用 .* 取整段值(含尖括号) -->
+      <ereg regexp=".*" search_in="hdr" header="To:" assign_to="us"/>
+      <ereg regexp=".*" search_in="hdr" header="From:" assign_to="them"/>
+      <ereg regexp="&lt;(.*)&gt;" search_in="hdr" header="Contact:" assign_to="_,peer_contact"/>
+    </action>
+  </recv>
+  <Reference variables="_"/>
+
+  <!-- ========== 7. 播放 test.alaw (PCMA, 无限循环)
+       格式: rtp_stream="<文件>,<循环次数>,<payloadtype>,<payloadparam>"
+         -1 = 无限循环;  8 = PCMA;  PCMA/8000 = 编码参数
+       裸 .alaw / .wav 均可 (.wav 会自动跳过 RIFF 头) ========== -->
+  <nop>
+    <action>
+      <exec rtp_stream="./test.alaw,-1,8,PCMA/8000"/>
+    </action>
+  </nop>
+
+  <!-- ========== 8. 等待对端 BYE, 15 秒超时; 超时则跳到 send_bye 主动挂断 ========== -->
+  <recv request="BYE" timeout="15000" ontimeout="send_bye"/>
+
+  <!-- ========== 9. 正常分支: 收到对端 BYE, 回 200, 然后跳到 call_end 结束
+       (next=call_end 用于跳过下面的主动挂断块) ========== -->
+  <send next="call_end">
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:sipp@[local_ip]:[local_port];transport=tcp>
+      Content-Length: 0
+    ]]>
+  </send>
+
+  <!-- ========== 超时分支: 50 秒内未收到 BYE, 主动发送 in-dialog BYE 挂断 ==========
+       From = [$us] (sipp 自己, 带 sipp 的 tag)
+       To   = [$them] (对端, 带对端的 tag)
+       RURI = [$peer_contact] (对端 Contact URI)
+       这样 FreeSWITCH 能按 Call-ID + From-tag + To-tag 正确匹配到 dialog ========== -->
+  <label id="send_bye"/>
+  <send start_txn="bye" retrans="500">
+    <![CDATA[
+      BYE [$peer_contact] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      [routes]
+      From: [$us]
+      To: [$them]
+      [last_Call-ID:]
+      CSeq: [cseq] BYE
+      Contact: <sip:sipp@[local_ip]:[local_port];transport=tcp>
+      Content-Length: 0
+    ]]>
+  </send>
+  <recv response="200" response_txn="bye" next="call_end"/>
+
+  <!-- ========== 结束 ========== -->
+  <label id="call_end"/>
+
+</scenario>
